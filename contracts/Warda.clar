@@ -12,6 +12,15 @@
 (define-constant err-insufficient-reputation (err u110))
 (define-constant err-invalid-reputation-type (err u111))
 (define-constant err-reputation-already-awarded (err u112))
+(define-constant err-service-not-found (err u113))
+(define-constant err-service-already-exists (err u114))
+(define-constant err-resource-not-found (err u115))
+(define-constant err-resource-already-exists (err u116))
+(define-constant err-booking-not-found (err u117))
+(define-constant err-resource-not-available (err u118))
+(define-constant err-booking-conflict (err u119))
+(define-constant err-invalid-booking-time (err u120))
+(define-constant err-unauthorized-action (err u121))
 
 (define-data-var next-proposal-id uint u1)
 (define-data-var total-residents uint u0)
@@ -19,6 +28,9 @@
 (define-data-var voting-period uint u1440)
 (define-data-var reputation-threshold uint u100)
 (define-data-var next-reputation-award-id uint u1)
+(define-data-var next-service-id uint u1)
+(define-data-var next-resource-id uint u1)
+(define-data-var next-booking-id uint u1)
 
 (define-map residents principal 
   {
@@ -66,6 +78,73 @@
     vote: bool,
     weight: uint
   })
+
+(define-map community-services uint
+  {
+    name: (string-ascii 100),
+    description: (string-ascii 300),
+    provider: principal,
+    ward: (string-ascii 50),
+    service-type: (string-ascii 30),
+    rate-per-hour: uint,
+    available: bool,
+    rating: uint,
+    total-bookings: uint,
+    created-at: uint
+  })
+
+(define-map community-resources uint
+  {
+    name: (string-ascii 100),
+    description: (string-ascii 300),
+    location: (string-ascii 100),
+    ward: (string-ascii 50),
+    resource-type: (string-ascii 30),
+    capacity: uint,
+    hourly-rate: uint,
+    available: bool,
+    managed-by: principal,
+    total-bookings: uint,
+    created-at: uint
+  })
+
+(define-map resource-bookings uint
+  {
+    resource-id: uint,
+    service-id: (optional uint),
+    booked-by: principal,
+    start-time: uint,
+    end-time: uint,
+    total-cost: uint,
+    status: (string-ascii 20),
+    purpose: (string-ascii 200),
+    created-at: uint,
+    confirmed-at: (optional uint)
+  })
+
+(define-map service-ratings {service-id: uint, rater: principal}
+  {
+    rating: uint,
+    review: (string-ascii 200),
+    rated-at: uint
+  })
+
+(define-map resource-availability {resource-id: uint, time-slot: uint} bool)
+
+(define-private (check-resource-availability (resource-id uint) (start-time uint) (end-time uint))
+  (is-none (map-get? resource-availability {resource-id: resource-id, time-slot: start-time})))
+
+(define-private (update-resource-availability (resource-id uint) (start-time uint) (end-time uint))
+  (begin
+    (map-set resource-availability {resource-id: resource-id, time-slot: start-time} false)
+    true))
+
+(define-private (clear-resource-availability (resource-id uint) (start-time uint) (end-time uint))
+  (begin
+    (map-delete resource-availability {resource-id: resource-id, time-slot: start-time})
+    true))
+
+
 
 (define-public (register-resident (ward (string-ascii 50)))
   (let ((caller tx-sender))
@@ -390,3 +469,249 @@
       (get active resident-data)
       (>= (get reputation-score resident-data) (var-get reputation-threshold)))
     false))
+
+(define-public (register-community-service (name (string-ascii 100))
+                                          (description (string-ascii 300))
+                                          (ward (string-ascii 50))
+                                          (service-type (string-ascii 30))
+                                          (rate-per-hour uint))
+  (let ((caller tx-sender)
+        (service-id (var-get next-service-id)))
+    (match (map-get? residents caller)
+      resident-data (begin
+        (asserts! (get active resident-data) err-not-registered)
+        (asserts! (is-none (map-get? community-services service-id)) err-service-already-exists)
+        (map-set community-services service-id {
+          name: name,
+          description: description,
+          provider: caller,
+          ward: ward,
+          service-type: service-type,
+          rate-per-hour: rate-per-hour,
+          available: true,
+          rating: u0,
+          total-bookings: u0,
+          created-at: stacks-block-height
+        })
+        (var-set next-service-id (+ service-id u1))
+        (ok service-id))
+      err-not-registered)))
+
+(define-public (register-community-resource (name (string-ascii 100))
+                                           (description (string-ascii 300))
+                                           (location (string-ascii 100))
+                                           (ward (string-ascii 50))
+                                           (resource-type (string-ascii 30))
+                                           (capacity uint)
+                                           (hourly-rate uint))
+  (let ((caller tx-sender)
+        (resource-id (var-get next-resource-id)))
+    (asserts! (is-eq caller contract-owner) err-owner-only)
+    (asserts! (is-none (map-get? community-resources resource-id)) err-resource-already-exists)
+    (map-set community-resources resource-id {
+      name: name,
+      description: description,
+      location: location,
+      ward: ward,
+      resource-type: resource-type,
+      capacity: capacity,
+      hourly-rate: hourly-rate,
+      available: true,
+      managed-by: caller,
+      total-bookings: u0,
+      created-at: stacks-block-height
+    })
+    (var-set next-resource-id (+ resource-id u1))
+    (ok resource-id)))
+
+(define-public (book-resource (resource-id uint)
+                             (start-time uint)
+                             (end-time uint)
+                             (purpose (string-ascii 200)))
+  (let ((caller tx-sender)
+        (booking-id (var-get next-booking-id)))
+    (match (map-get? residents caller)
+      resident-data (begin
+        (asserts! (get active resident-data) err-not-registered)
+        (match (map-get? community-resources resource-id)
+          resource-data (begin
+            (asserts! (get available resource-data) err-resource-not-available)
+            (asserts! (> end-time start-time) err-invalid-booking-time)
+            (asserts! (check-resource-availability resource-id start-time end-time) err-booking-conflict)
+            (let ((duration (- end-time start-time))
+                  (total-cost (* duration (get hourly-rate resource-data))))
+              (asserts! (>= (stx-get-balance caller) total-cost) err-insufficient-funds)
+              (try! (stx-transfer? total-cost caller (get managed-by resource-data)))
+              (map-set resource-bookings booking-id {
+                resource-id: resource-id,
+                service-id: none,
+                booked-by: caller,
+                start-time: start-time,
+                end-time: end-time,
+                total-cost: total-cost,
+                status: "confirmed",
+                purpose: purpose,
+                created-at: stacks-block-height,
+                confirmed-at: (some stacks-block-height)
+              })
+              (update-resource-availability resource-id start-time end-time)
+              (map-set community-resources resource-id 
+                (merge resource-data {total-bookings: (+ (get total-bookings resource-data) u1)}))
+              (var-set next-booking-id (+ booking-id u1))
+              (ok booking-id)))
+          err-resource-not-found))
+      err-not-registered)))
+
+(define-public (book-service-with-resource (service-id uint)
+                                          (resource-id uint)
+                                          (start-time uint)
+                                          (end-time uint)
+                                          (purpose (string-ascii 200)))
+  (let ((caller tx-sender)
+        (booking-id (var-get next-booking-id)))
+    (match (map-get? residents caller)
+      resident-data (begin
+        (asserts! (get active resident-data) err-not-registered)
+        (match (map-get? community-services service-id)
+          service-data (begin
+            (asserts! (get available service-data) err-service-not-found)
+            (match (map-get? community-resources resource-id)
+              resource-data (begin
+                (asserts! (get available resource-data) err-resource-not-available)
+                (asserts! (> end-time start-time) err-invalid-booking-time)
+                (asserts! (check-resource-availability resource-id start-time end-time) err-booking-conflict)
+                (let ((duration (- end-time start-time))
+                      (service-cost (* duration (get rate-per-hour service-data)))
+                      (resource-cost (* duration (get hourly-rate resource-data)))
+                      (total-cost (+ service-cost resource-cost)))
+                  (asserts! (>= (stx-get-balance caller) total-cost) err-insufficient-funds)
+                  (try! (stx-transfer? service-cost caller (get provider service-data)))
+                  (try! (stx-transfer? resource-cost caller (get managed-by resource-data)))
+                  (map-set resource-bookings booking-id {
+                    resource-id: resource-id,
+                    service-id: (some service-id),
+                    booked-by: caller,
+                    start-time: start-time,
+                    end-time: end-time,
+                    total-cost: total-cost,
+                    status: "confirmed",
+                    purpose: purpose,
+                    created-at: stacks-block-height,
+                    confirmed-at: (some stacks-block-height)
+                  })
+                  (update-resource-availability resource-id start-time end-time)
+                  (map-set community-resources resource-id 
+                    (merge resource-data {total-bookings: (+ (get total-bookings resource-data) u1)}))
+                  (map-set community-services service-id 
+                    (merge service-data {total-bookings: (+ (get total-bookings service-data) u1)}))
+                  (var-set next-booking-id (+ booking-id u1))
+                  (ok booking-id)))
+              err-resource-not-found))
+          err-service-not-found))
+      err-not-registered)))
+
+(define-public (cancel-booking (booking-id uint))
+  (let ((caller tx-sender))
+    (match (map-get? resource-bookings booking-id)
+      booking-data (begin
+        (asserts! (or (is-eq caller (get booked-by booking-data))
+                     (is-eq caller contract-owner)) err-unauthorized-action)
+        (asserts! (is-eq (get status booking-data) "confirmed") err-booking-not-found)
+        (map-set resource-bookings booking-id 
+          (merge booking-data {status: "cancelled"}))
+        (clear-resource-availability (get resource-id booking-data) 
+                                   (get start-time booking-data) 
+                                   (get end-time booking-data))
+        (ok true))
+      err-booking-not-found)))
+
+(define-public (rate-service (service-id uint) (rating uint) (review (string-ascii 200)))
+  (let ((caller tx-sender))
+    (match (map-get? residents caller)
+      resident-data (begin
+        (asserts! (get active resident-data) err-not-registered)
+        (asserts! (and (>= rating u1) (<= rating u5)) err-invalid-reputation-type)
+        (match (map-get? community-services service-id)
+          service-data (begin
+            (map-set service-ratings {service-id: service-id, rater: caller} {
+              rating: rating,
+              review: review,
+              rated-at: stacks-block-height
+            })
+            (let ((new-rating u3))
+              (map-set community-services service-id 
+                (merge service-data {rating: new-rating}))
+              (ok true)))
+          err-service-not-found))
+      err-not-registered)))
+
+(define-public (toggle-service-availability (service-id uint))
+  (let ((caller tx-sender))
+    (match (map-get? community-services service-id)
+      service-data (begin
+        (asserts! (is-eq caller (get provider service-data)) err-unauthorized-action)
+        (map-set community-services service-id 
+          (merge service-data {available: (not (get available service-data))}))
+        (ok (not (get available service-data))))
+      err-service-not-found)))
+
+(define-public (toggle-resource-availability (resource-id uint))
+  (let ((caller tx-sender))
+    (match (map-get? community-resources resource-id)
+      resource-data (begin
+        (asserts! (or (is-eq caller (get managed-by resource-data))
+                     (is-eq caller contract-owner)) err-unauthorized-action)
+        (map-set community-resources resource-id 
+          (merge resource-data {available: (not (get available resource-data))}))
+        (ok (not (get available resource-data))))
+      err-resource-not-found)))
+
+(define-read-only (get-community-service (service-id uint))
+  (map-get? community-services service-id))
+
+(define-read-only (get-community-resource (resource-id uint))
+  (map-get? community-resources resource-id))
+
+(define-read-only (get-resource-booking (booking-id uint))
+  (map-get? resource-bookings booking-id))
+
+(define-read-only (get-service-rating (service-id uint) (rater principal))
+  (map-get? service-ratings {service-id: service-id, rater: rater}))
+
+(define-read-only (get-next-service-id)
+  (var-get next-service-id))
+
+(define-read-only (get-next-resource-id)
+  (var-get next-resource-id))
+
+(define-read-only (get-next-booking-id)
+  (var-get next-booking-id))
+
+(define-read-only (is-resource-available (resource-id uint) (time-slot uint))
+  (default-to true (map-get? resource-availability {resource-id: resource-id, time-slot: time-slot})))
+
+(define-read-only (get-services-by-ward (ward (string-ascii 50)))
+  (filter get-services-in-ward (list u1 u2 u3 u4 u5)))
+
+(define-read-only (get-resources-by-ward (ward (string-ascii 50)))
+  (filter get-resources-in-ward (list u1 u2 u3 u4 u5)))
+
+(define-read-only (get-user-bookings (user principal))
+  (filter get-user-booking-filter (list u1 u2 u3 u4 u5)))
+
+(define-private (get-services-in-ward (service-id uint))
+  (match (map-get? community-services service-id)
+    service-data (is-eq (get ward service-data) "")
+    false))
+
+(define-private (get-resources-in-ward (resource-id uint))
+  (match (map-get? community-resources resource-id)
+    resource-data (is-eq (get ward resource-data) "")
+    false))
+
+(define-private (get-user-booking-filter (booking-id uint))
+  (match (map-get? resource-bookings booking-id)
+    booking-data (is-eq (get booked-by booking-data) tx-sender)
+    false))
+
+
